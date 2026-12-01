@@ -22,19 +22,20 @@ from pyop.exceptions import (
 )
 from pyop.message import AuthorizationRequest
 
-from ..authSessions.crud import AuthSessionCreate, AuthSessionCRUD
-from ..authSessions.models import AuthSession, AuthSessionPatch, AuthSessionState
-from ..clientConfigurations.crud import ClientConfigurationCRUD
-from ..core.acapy.client import AcapyClient
-from ..core.config import settings
-from ..core.logger_util import log_debug
-from ..core.oidc import provider
-from ..core.oidc.issue_token_service import Token
-from ..core.siem_audit import (
+from ..adapters.acapy.client import AcapyClient, AcapyError
+from ..adapters.logger_util import log_debug
+from ..adapters.oidc import provider
+from ..adapters.siem_audit import (
     audit_auth_session_initiated,
     audit_proof_request_created,
     audit_token_issued,
 )
+from ..authSessions.crud import AuthSessionCreate, AuthSessionCRUD
+from ..authSessions.models import AuthSession, AuthSessionState
+from ..clientConfigurations.crud import ClientConfigurationCRUD
+from ..config import settings
+from ..core.auth_session import Expired
+from ..core.oidc.issue_token_service import Token
 from ..db.session import get_db
 from ..routers.sse import notify
 from ..verificationConfigs.crud import VerificationConfigCRUD
@@ -48,6 +49,18 @@ VerifiedCredentialTokenUri = f"/{provider.TokenUriEndpoint}"
 VerifiedCredentialUserInfoUri = f"/{provider.UserInfoUriEndpoint}"
 
 logger: structlog.typing.FilteringBoundLogger = structlog.getLogger(__name__)
+
+
+def _from_agent[T](result: T | AcapyError) -> T:
+    """Turn an ACA-Py failure into a 502; the reason stays in our logs."""
+    if isinstance(result, AcapyError):
+        logger.error("ACA-Py request failed", reason=result.reason)
+        raise HTTPException(
+            status_code=http_status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach the verifier agent",
+        )
+    return result
+
 
 # Module-level Jinja2 environment — thread-safe, avoids per-request allocation.
 _jinja_env = Environment(loader=BaseLoader(), autoescape=True)
@@ -66,25 +79,13 @@ async def poll_pres_exch_complete(pid: str, db: Database = Depends(get_db)):
 
     pid = str(auth_session.id)
 
-    """
-     Check if proof is expired. But only if the proof has not been started.
-     NOTE: This should eventually be moved to a background task.
-    """
-    # Handle comparison between timezone-aware and naive datetimes
-    now = datetime.now()
-    expired_time = auth_session.expired_timestamp
-
-    # If expired_time is timezone-aware, convert now to UTC for comparison
-    if expired_time.tzinfo is not None:
-        now = datetime.now(UTC)
-
-    if expired_time < now and auth_session.proof_status == AuthSessionState.NOT_STARTED:
+    expired = await AuthSessionCRUD(db).advance(
+        auth_session, Expired(datetime.now(UTC))
+    )
+    if isinstance(expired, AuthSession):
         logger.warning("PROOF EXPIRED")
-        auth_session.proof_status = AuthSessionState.EXPIRED
-        await AuthSessionCRUD(db).patch(
-            str(auth_session.id), AuthSessionPatch(**auth_session.model_dump())
-        )
         await notify(pid, "expired")
+        auth_session = expired
 
     return {"proof_status": auth_session.proof_status}
 
@@ -170,11 +171,13 @@ async def get_authorize(request: Request, db: Database = Depends(get_db)):
 
     if settings.USE_CONNECTION_BASED_VERIFICATION:
         # Connection-based verification flow
-        oob_invite_response = await client.create_connection_invitation(
-            multi_use=False,
-            presentation_exchange=None,  # No attachment - establish connection first
-            use_public_did=use_public_did,
-            auto_accept=True,  # Auto-accept connections to avoid manual acceptance
+        oob_invite_response = _from_agent(
+            await client.create_connection_invitation(
+                multi_use=False,
+                presentation_exchange=None,  # No attachment - establish connection first
+                use_public_did=use_public_did,
+                auto_accept=True,  # Auto-accept connections to avoid manual acceptance
+            )
         )
         msg_contents = oob_invite_response.invitation
 
@@ -188,12 +191,12 @@ async def get_authorize(request: Request, db: Database = Depends(get_db)):
         pres_ex_id = f"{oob_invite_response.invi_msg_id}"
     else:
         # EXISTING: Out-of-band verification flow
-        response = await client.create_presentation_request(proof_request)
+        response = _from_agent(await client.create_presentation_request(proof_request))
         pres_exch_dict = response.model_dump()
         pres_ex_id = response.pres_ex_id
 
-        oob_invite_response = await client.oob_create_invitation(
-            pres_exch_dict, use_public_did
+        oob_invite_response = _from_agent(
+            await client.oob_create_invitation(pres_exch_dict, use_public_did)
         )
         msg_contents = oob_invite_response.invitation
 
@@ -384,16 +387,6 @@ def _invalid_grant() -> HTTPException:
     )
 
 
-def _split_subject(claims: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
-    """Separate the presentation's `sub` from the other claims.
-
-    PyOP reads `sub` from authz_info; leaving it in the claims as well makes
-    IdToken() receive it twice and raise a TypeError.
-    """
-    rest = {k: v for k, v in claims.items() if k != "sub"}
-    return claims.get("sub") or None, rest
-
-
 def _with_claims(
     authz_info: dict[str, Any], claims: dict[str, Any], sub: str | None
 ) -> dict[str, Any]:
@@ -472,9 +465,10 @@ async def post_token(request: Request, db: Database = Depends(get_db)):
             raise _invalid_grant()
 
         ver_config = await VerificationConfigCRUD(db).get(auth_session.ver_config_id)
-        sub, claims = _split_subject(
-            Token.get_claims(auth_session, ver_config, settings.ACAPY_PROOF_FORMAT)
+        token_claims = Token.get_claims(
+            auth_session, ver_config, settings.ACAPY_PROOF_FORMAT
         )
+        sub, claims = token_claims.sub, token_claims.for_pyop()
         user_id = sub or auth_session.pyop_user_id
 
         if sub:

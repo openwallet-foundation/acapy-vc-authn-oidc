@@ -10,11 +10,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.authSessions.models import AuthSession, AuthSessionState
+from api.core.auth_session import FINAL_STATES
 from api.core.models import PyObjectId
 from api.routers import sse as sse_module
 from api.routers.sse import (
-    TERMINAL_STATES,
-    _expire_if_needed,
+    _final_status,
     _format_event,
     _get_initial_state,
     _latest,
@@ -25,6 +25,7 @@ from api.routers.sse import (
     notify,
     router,
 )
+from api.routers.tests.fakes import fake_advance, saved_session, saved_sessions
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -39,7 +40,7 @@ def _make_app() -> FastAPI:
 
 
 def _make_auth_session(
-    status: AuthSessionState = AuthSessionState.NOT_STARTED,
+    status: AuthSessionState = AuthSessionState.NOT_STARTED, **fields: object
 ) -> AuthSession:
     """Create a minimal AuthSession for mocking."""
     return AuthSession(
@@ -49,6 +50,7 @@ def _make_auth_session(
         pyop_auth_code="test-code",
         response_url="http://test.com/callback",
         proof_status=status,
+        **fields,
     )
 
 
@@ -206,7 +208,7 @@ class TestSseEndpoint:
     def test_sse_closes_stream_on_terminal_status_in_db(self):
         """When DB state is already terminal, stream should end after first event."""
         app = _make_app()
-        for terminal_status in TERMINAL_STATES:
+        for terminal_status in FINAL_STATES:
             auth_session = _make_auth_session(terminal_status)
             mock_crud = MagicMock()
             mock_crud.get = AsyncMock(return_value=auth_session)
@@ -218,21 +220,6 @@ class TestSseEndpoint:
                     resp = client.get("/sse/status/507f1f77bcf86cd799439011")
                     assert resp.status_code == 200
                     assert terminal_status.value.encode() in resp.content
-
-
-# ---------------------------------------------------------------------------
-# Unit tests: terminal state set
-# ---------------------------------------------------------------------------
-
-
-class TestTerminalStates:
-    def test_terminal_states_are_correct(self):
-        assert AuthSessionState.VERIFIED in TERMINAL_STATES
-        assert AuthSessionState.FAILED in TERMINAL_STATES
-        assert AuthSessionState.EXPIRED in TERMINAL_STATES
-        assert AuthSessionState.ABANDONED in TERMINAL_STATES
-        assert AuthSessionState.NOT_STARTED not in TERMINAL_STATES
-        assert AuthSessionState.PENDING not in TERMINAL_STATES
 
 
 # ---------------------------------------------------------------------------
@@ -639,81 +626,123 @@ class TestSecondsUntilExpiry:
         far_future = datetime.now(UTC) + timedelta(seconds=300)
         assert _seconds_until_expiry(far_future) == 30.0
 
-    def test_handles_naive_datetime(self):
-        future = datetime.now() + timedelta(seconds=15)
+    def test_reads_naive_datetime_as_utc(self):
+        future = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=15)
         result = _seconds_until_expiry(future)
         assert 13.0 < result <= 15.0
 
 
 # ---------------------------------------------------------------------------
-# Unit tests: _expire_if_needed
+# Unit tests: _final_status
 # ---------------------------------------------------------------------------
 
 
 class TestExpireIfNeeded:
     @pytest.mark.asyncio
-    async def test_returns_true_and_patches_db_when_expired(self):
+    async def test_expires_the_session_when_its_deadline_passed(self):
         mock_db = MagicMock()
         mock_crud = MagicMock()
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=30)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=30),
+        )
         mock_crud.get = AsyncMock(return_value=session)
-        mock_crud.patch = AsyncMock()
+        mock_crud.advance = fake_advance()
 
-        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
-            result = await _expire_if_needed(str(session.id), mock_db)
+        with (
+            patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud),
+            patch("api.routers.sse.notify", new_callable=AsyncMock) as mock_notify,
+        ):
+            result = await _final_status(str(session.id), mock_db)
 
-        assert result is True
-        mock_crud.patch.assert_awaited_once()
-        call_args = mock_crud.patch.call_args
-        assert call_args[0][1].proof_status == AuthSessionState.EXPIRED
+        assert result is AuthSessionState.EXPIRED
+        mock_crud.advance.assert_awaited_once()
+        assert saved_session(mock_crud.advance).proof_status == AuthSessionState.EXPIRED
+        mock_notify.assert_awaited_once_with(str(session.id), "expired")
 
     @pytest.mark.asyncio
-    async def test_returns_false_when_not_yet_expired(self):
+    async def test_returns_expired_when_another_stream_expired_the_session(self):
         mock_db = MagicMock()
         mock_crud = MagicMock()
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) + timedelta(seconds=300)
-        mock_crud.get = AsyncMock(return_value=session)
-        mock_crud.patch = AsyncMock()
-
-        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
-            result = await _expire_if_needed(str(session.id), mock_db)
-
-        assert result is False
-        mock_crud.patch.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_returns_false_for_non_not_started_status(self):
-        mock_db = MagicMock()
-        mock_crud = MagicMock()
-        for status in [
-            AuthSessionState.PENDING,
-            AuthSessionState.VERIFIED,
-            AuthSessionState.FAILED,
+        session = _make_auth_session(
             AuthSessionState.EXPIRED,
-        ]:
-            session = _make_auth_session(status)
-            session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=30)
-            mock_crud.get = AsyncMock(return_value=session)
-            mock_crud.patch = AsyncMock()
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=30),
+        )
+        mock_crud.get = AsyncMock(return_value=session)
+        mock_crud.advance = fake_advance()
 
-            with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
-                result = await _expire_if_needed(str(session.id), mock_db)
+        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
+            result = await _final_status(str(session.id), mock_db)
 
-            assert result is False, f"Expected False for status={status}"
-            mock_crud.patch.assert_not_awaited()
+        assert result is AuthSessionState.EXPIRED
+        mock_crud.advance.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_returns_false_and_logs_on_db_error(self):
+    async def test_returns_none_when_not_yet_expired(self):
+        mock_db = MagicMock()
+        mock_crud = MagicMock()
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) + timedelta(seconds=300),
+        )
+        mock_crud.get = AsyncMock(return_value=session)
+        mock_crud.advance = fake_advance()
+
+        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
+            result = await _final_status(str(session.id), mock_db)
+
+        assert result is None
+        assert saved_sessions(mock_crud.advance) == []
+
+    @pytest.mark.asyncio
+    async def test_returns_none_while_pending(self):
+        mock_db = MagicMock()
+        mock_crud = MagicMock()
+        session = _make_auth_session(
+            AuthSessionState.PENDING,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=30),
+        )
+        mock_crud.get = AsyncMock(return_value=session)
+        mock_crud.advance = fake_advance()
+
+        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
+            result = await _final_status(str(session.id), mock_db)
+
+        assert result is None
+        assert saved_sessions(mock_crud.advance) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status", [AuthSessionState.VERIFIED, AuthSessionState.FAILED]
+    )
+    async def test_returns_a_final_status_that_was_never_notified(
+        self, status: AuthSessionState
+    ):
+        """The keepalive read is the fallback when notify after a save is lost."""
+        mock_db = MagicMock()
+        mock_crud = MagicMock()
+        session = _make_auth_session(
+            status, expired_timestamp=datetime.now(UTC) - timedelta(seconds=30)
+        )
+        mock_crud.get = AsyncMock(return_value=session)
+        mock_crud.advance = fake_advance()
+
+        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
+            result = await _final_status(str(session.id), mock_db)
+
+        assert result is status
+        mock_crud.advance.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_returns_none_and_logs_on_db_error(self):
         mock_db = MagicMock()
         mock_crud = MagicMock()
         mock_crud.get = AsyncMock(side_effect=Exception("DB unavailable"))
 
         with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
-            result = await _expire_if_needed("any-pid", mock_db)
+            result = await _final_status("any-pid", mock_db)
 
-        assert result is False
+        assert result is None
 
 
 # ---------------------------------------------------------------------------
@@ -734,12 +763,14 @@ class TestSinglePodStreamExpiry:
     def test_stream_emits_expired_immediately_when_session_already_expired(self):
         """If the session deadline has already passed on connect, emit expired and close."""
         app = _make_app()
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=30)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=30),
+        )
 
         mock_crud = MagicMock()
         mock_crud.get = AsyncMock(return_value=session)
-        mock_crud.patch = AsyncMock()
+        mock_crud.advance = fake_advance()
 
         with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
             with patch("api.routers.sse.settings") as mock_settings:
@@ -750,28 +781,32 @@ class TestSinglePodStreamExpiry:
         assert resp.status_code == 200
         assert b"expired" in resp.content
         # Should have patched the DB to record the expiry
-        mock_crud.patch.assert_awaited()
+        mock_crud.advance.assert_awaited()
 
     @pytest.mark.asyncio
     async def test_stream_emits_expired_on_keepalive_timeout(self):
-        """Timeout fires → _expire_if_needed returns True → expired event emitted."""
+        """Timeout fires → _final_status returns EXPIRED → expired event emitted."""
         mock_db = MagicMock()
         mock_request = MagicMock()
         mock_request.is_disconnected = AsyncMock(return_value=False)
 
         # Session not yet expired on connect (so connect-time check passes)
-        # then expired when the timeout handler calls _expire_if_needed.
-        future_session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        future_session.expired_timestamp = datetime.now(UTC) + timedelta(seconds=300)
-        expired_session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        expired_session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=1)
+        # then expired when the timeout handler calls _final_status.
+        future_session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) + timedelta(seconds=300),
+        )
+        expired_session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=1),
+        )
 
         mock_crud = MagicMock()
-        # _get_initial_state, connect-time _expire_if_needed, then loop _expire_if_needed
+        # _get_initial_state, connect-time _final_status, then loop _final_status
         mock_crud.get = AsyncMock(
             side_effect=[future_session, future_session, expired_session]
         )
-        mock_crud.patch = AsyncMock()
+        mock_crud.advance = fake_advance()
 
         call_count = 0
         original_wait_for = asyncio.wait_for
@@ -797,13 +832,48 @@ class TestSinglePodStreamExpiry:
         assert "expired" in content
 
     @pytest.mark.asyncio
+    async def test_keepalive_delivers_a_status_whose_notify_was_lost(self):
+        """The webhook saved VERIFIED but its notify never reached this stream."""
+        mock_db = MagicMock()
+        mock_request = MagicMock()
+        mock_request.is_disconnected = AsyncMock(return_value=False)
+        deadline = datetime.now(UTC) + timedelta(seconds=300)
+        mock_crud = MagicMock()
+        mock_crud.get = AsyncMock(
+            side_effect=[
+                _make_auth_session(
+                    AuthSessionState.NOT_STARTED, expired_timestamp=deadline
+                ),
+                _make_auth_session(
+                    AuthSessionState.VERIFIED, expired_timestamp=deadline
+                ),
+            ]
+        )
+
+        async def mock_wait_for(coro, timeout):
+            coro.close()
+            raise TimeoutError()
+
+        collected = []
+        with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
+            with patch("api.routers.sse.asyncio.wait_for", mock_wait_for):
+                async for chunk in sse_module._single_pod_stream(
+                    "test-pid", mock_request, mock_db
+                ):
+                    collected.append(chunk)
+
+        assert '"status": "verified"' in "".join(collected)
+
+    @pytest.mark.asyncio
     async def test_stream_continues_when_event_fires_with_no_status(self):
         """Event fires but _latest has no entry → continue without yielding."""
         mock_db = MagicMock()
         mock_request = MagicMock()
 
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) + timedelta(seconds=300)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) + timedelta(seconds=300),
+        )
         mock_crud = MagicMock()
         mock_crud.get = AsyncMock(return_value=session)
 
@@ -850,12 +920,14 @@ class TestMultiPodStreamExpiry:
     def test_multi_pod_stream_emits_expired_on_connect(self):
         """Multi-pod: already-expired session on connect → emit expired and close."""
         app = _make_app()
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=30)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=30),
+        )
 
         mock_crud = MagicMock()
         mock_crud.get = AsyncMock(return_value=session)
-        mock_crud.patch = AsyncMock()
+        mock_crud.advance = fake_advance()
 
         mock_redis = MagicMock()
         mock_pubsub = MagicMock()
@@ -879,7 +951,7 @@ class TestMultiPodStreamExpiry:
 
         assert resp.status_code == 200
         assert b"expired" in resp.content
-        mock_crud.patch.assert_awaited()
+        mock_crud.advance.assert_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -907,8 +979,10 @@ class TestSinglePodDoubleSubscribeWarning:
 
         # Use NOT_STARTED with a future timestamp so the stream reaches the
         # _signals assignment (VERIFIED would return early as terminal).
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) + timedelta(seconds=300)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) + timedelta(seconds=300),
+        )
         mock_crud = MagicMock()
         mock_crud.get = AsyncMock(return_value=session)
 
@@ -939,7 +1013,7 @@ class TestSinglePodDoubleSubscribeWarning:
 
 
 class TestSseOnlyExpiry:
-    """Verify that _expire_if_needed both patches DB and triggers the expired SSE
+    """Verify that _final_status both patches DB and triggers the expired SSE
     event — confirming the polling timer in the frontend is not needed."""
 
     def setup_method(self):
@@ -952,32 +1026,36 @@ class TestSseOnlyExpiry:
         _latest.clear()
 
     @pytest.mark.asyncio
-    async def test_expire_if_needed_patches_db_and_returns_true(self):
-        """_expire_if_needed marks the session EXPIRED in DB and signals expiry."""
+    async def test_final_status_patches_db_and_returns_true(self):
+        """_final_status marks the session EXPIRED in DB and signals expiry."""
         mock_db = MagicMock()
         mock_crud = MagicMock()
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=60)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=60),
+        )
         mock_crud.get = AsyncMock(return_value=session)
-        mock_crud.patch = AsyncMock()
+        mock_crud.advance = fake_advance()
 
         with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
-            result = await _expire_if_needed(str(session.id), mock_db)
+            result = await _final_status(str(session.id), mock_db)
 
-        assert result is True
-        mock_crud.patch.assert_awaited_once()
-        patched = mock_crud.patch.call_args[0][1]
+        assert result is AuthSessionState.EXPIRED
+        mock_crud.advance.assert_awaited_once()
+        patched = saved_session(mock_crud.advance)
         assert patched.proof_status == AuthSessionState.EXPIRED
 
     def test_sse_stream_emits_expired_event_without_polling(self):
         """The SSE stream emits an 'expired' event server-side; no client polling needed."""
         app = _make_app()
-        session = _make_auth_session(AuthSessionState.NOT_STARTED)
-        session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=60)
+        session = _make_auth_session(
+            AuthSessionState.NOT_STARTED,
+            expired_timestamp=datetime.now(UTC) - timedelta(seconds=60),
+        )
 
         mock_crud = MagicMock()
         mock_crud.get = AsyncMock(return_value=session)
-        mock_crud.patch = AsyncMock()
+        mock_crud.advance = fake_advance()
 
         with patch("api.routers.sse.AuthSessionCRUD", return_value=mock_crud):
             with patch("api.routers.sse.settings") as mock_settings:
@@ -988,7 +1066,7 @@ class TestSseOnlyExpiry:
         assert resp.status_code == 200
         assert b"expired" in resp.content
         # DB was patched — expiry was handled server-side via SSE, not polling
-        mock_crud.patch.assert_awaited()
+        mock_crud.advance.assert_awaited()
 
 
 # ---------------------------------------------------------------------------

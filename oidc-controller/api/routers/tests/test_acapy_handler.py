@@ -9,13 +9,17 @@ from bson import ObjectId
 from fastapi import HTTPException
 from pymongo.database import Database
 
+from api.adapters.acapy.client import AcapyClient, AcapyError
 from api.authSessions.models import AuthSession, AuthSessionState
-from api.core.config import settings
+from api.config import settings
+from api.core.acapy.models import CreatePresentationResponse
+from api.core.models import PyObjectId
+from api.core.oidc.tests.__mocks__ import presentation as mock_presentation
 from api.routers.acapy_handler import (
-    _extract_credential_schemas,
-    _extract_issuer_dids,
+    _audit_presentations,
     post_topic,
 )
+from api.routers.tests.fakes import fake_advance, saved_session, saved_sessions
 
 
 @pytest.fixture
@@ -24,38 +28,27 @@ def mock_db():
     return MagicMock(spec=Database)
 
 
+SESSION_ID = "507f1f77bcf86cd799439011"
+
+
 @pytest.fixture
 def mock_auth_session():
-    """Mock auth session fixture."""
-    auth_session = MagicMock(spec=AuthSession)
-    auth_session.id = "test-session-id"
-    auth_session.pres_exch_id = "test-pres-ex-id"
-    auth_session.connection_id = "test-connection-id"
-    auth_session.proof_request = {"test": "proof_request"}
-    auth_session.proof_status = AuthSessionState.NOT_STARTED
-    auth_session.expired_timestamp = datetime.now(UTC) + timedelta(seconds=3600)
-    auth_session.ver_config_id = "test-ver-config-id"
-    auth_session.request_parameters = {"test": "params"}
-    auth_session.pyop_auth_code = "test-auth-code"
-    auth_session.response_url = "http://test.com/callback"
-    auth_session.presentation_exchange = {}
-    auth_session.multi_use = False
-    auth_session.model_dump = MagicMock(
-        return_value={
-            "id": "test-session-id",
-            "pres_exch_id": "test-pres-ex-id",
-            "connection_id": "test-connection-id",
-            "proof_request": {"test": "proof_request"},
-            "proof_status": AuthSessionState.NOT_STARTED,
-            "ver_config_id": "test-ver-config-id",
-            "request_parameters": {"test": "params"},
-            "pyop_auth_code": "test-auth-code",
-            "response_url": "http://test.com/callback",
-            "presentation_exchange": {},
-            "multi_use": False,
-        }
+    """Auth session fixture."""
+    return AuthSession(
+        _id=PyObjectId(SESSION_ID),
+        pres_exch_id="test-pres-ex-id",
+        connection_id="test-connection-id",
+        proof_request={"test": "proof_request"},
+        expired_timestamp=datetime.now(UTC) + timedelta(seconds=3600),
+        ver_config_id="test-ver-config-id",
+        request_parameters={"test": "params"},
+        pyop_auth_code="test-auth-code",
+        response_url="http://test.com/callback",
     )
-    return auth_session
+
+
+def _saved_session(mock_auth_session_crud: MagicMock) -> AuthSession:
+    return saved_session(mock_auth_session_crud.return_value.advance)
 
 
 @pytest.fixture
@@ -96,13 +89,12 @@ class TestConnectionBasedVerificationWebhooks:
         mock_auth_session_crud.return_value.get_by_connection_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.send_presentation_request_by_connection.return_value = (
-            MagicMock(
-                pres_ex_id="new-pres-ex-id",
-                model_dump=MagicMock(return_value={"pres_ex_id": "new-pres-ex-id"}),
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.send_presentation_request_by_connection = AsyncMock(
+            return_value=CreatePresentationResponse(
+                thread_id="thread-id", pres_ex_id="new-pres-ex-id", pres_request={}
             )
         )
         mock_acapy_client.return_value = mock_client_instance
@@ -119,7 +111,7 @@ class TestConnectionBasedVerificationWebhooks:
             connection_id="test-connection-id",
             presentation_request_configuration={"test": "proof_request"},
         )
-        mock_auth_session_crud.return_value.patch.assert_called_once()
+        mock_auth_session_crud.return_value.advance.assert_called_once()
 
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
@@ -148,13 +140,13 @@ class TestConnectionBasedVerificationWebhooks:
         mock_auth_session_crud.return_value.get_by_connection_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.send_presentation_request_by_connection.side_effect = (
-            Exception("Connection error")
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.send_presentation_request_by_connection = AsyncMock(
+            return_value=AcapyError("Connection error")
         )
-        mock_client_instance.send_problem_report.return_value = True
+        mock_client_instance.send_problem_report = AsyncMock(return_value=None)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -163,9 +155,9 @@ class TestConnectionBasedVerificationWebhooks:
         # Verify
         assert result == {}
         mock_client_instance.send_problem_report.assert_called_once_with(
-            "test-pres-ex-id", "Failed to send presentation request: Connection error"
+            "test-pres-ex-id", "Failed to send presentation request"
         )
-        mock_notify.assert_awaited_once_with("test-session-id", "failed")
+        mock_notify.assert_awaited_once_with(SESSION_ID, "failed")
 
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
@@ -192,13 +184,13 @@ class TestConnectionBasedVerificationWebhooks:
 
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.send_problem_report.return_value = True
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.send_problem_report.return_value = None
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -209,7 +201,45 @@ class TestConnectionBasedVerificationWebhooks:
         mock_client_instance.send_problem_report.assert_called_once_with(
             "test-pres-ex-id", "Presentation verification failed: Verification failed"
         )
-        mock_notify.assert_awaited_once_with("test-session-id", "failed")
+        mock_notify.assert_awaited_once_with(SESSION_ID, "failed")
+
+    @pytest.mark.asyncio
+    @patch("api.routers.acapy_handler.AuthSessionCRUD")
+    @patch("api.routers.acapy_handler.AcapyClient")
+    @patch("api.routers.acapy_handler.notify")
+    async def test_late_failure_does_not_overwrite_a_verified_session(
+        self,
+        mock_notify,
+        mock_acapy_client,
+        mock_auth_session_crud,
+        mock_request,
+        mock_db,
+        mock_auth_session,
+    ):
+        webhook_body = {
+            "pres_ex_id": "test-pres-ex-id",
+            "state": "done",
+            "verified": "false",
+            "error_msg": "Verification failed",
+        }
+        mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
+        verified = mock_auth_session.model_copy(
+            update={"proof_status": AuthSessionState.VERIFIED}
+        )
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
+            return_value=verified
+        )
+        advance = fake_advance()
+        mock_auth_session_crud.return_value.advance = advance
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_acapy_client.return_value = mock_client_instance
+
+        result = await post_topic(mock_request, "present_proof_v2_0", mock_db)
+
+        assert result == {}
+        assert saved_sessions(advance) == []
+        mock_notify.assert_not_awaited()
+        mock_client_instance.send_problem_report.assert_not_called()
 
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
@@ -237,35 +267,14 @@ class TestConnectionBasedVerificationWebhooks:
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
         # Configure auth session as multi-use
-        mock_auth_session.multi_use = True
-        mock_auth_session.model_dump = MagicMock(
-            return_value={
-                "id": "test-session-id",
-                "pres_exch_id": "test-pres-ex-id",
-                "connection_id": "test-connection-id",
-                "proof_request": {"test": "proof_request"},
-                "proof_status": AuthSessionState.NOT_STARTED,
-                "ver_config_id": "test-ver-config-id",
-                "request_parameters": {"test": "params"},
-                "pyop_auth_code": "test-auth-code",
-                "response_url": "http://test.com/callback",
-                "presentation_exchange": {},
-                "multi_use": True,
-            }
-        )
+        mock_auth_session = mock_auth_session.model_copy(update={"multi_use": True})
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.get_presentation_request = AsyncMock(
-            return_value={"by_format": {"test": "presentation"}}
-        )
-        mock_client_instance.delete_presentation_record_and_connection = AsyncMock(
-            return_value=(True, False, [])
-        )
+        mock_client_instance = MagicMock(spec=AcapyClient)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -275,7 +284,7 @@ class TestConnectionBasedVerificationWebhooks:
         assert result == {}
         # Verify connection was NOT deleted
         mock_client_instance.delete_connection.assert_not_called()
-        mock_notify.assert_awaited_once_with("test-session-id", "verified")
+        mock_notify.assert_awaited_once_with(SESSION_ID, "verified")
 
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
@@ -301,13 +310,13 @@ class TestConnectionBasedVerificationWebhooks:
 
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.send_problem_report.return_value = True
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.send_problem_report.return_value = None
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -318,7 +327,7 @@ class TestConnectionBasedVerificationWebhooks:
         mock_client_instance.send_problem_report.assert_called_once_with(
             "test-pres-ex-id", "Presentation abandoned: Presentation abandoned by user"
         )
-        mock_notify.assert_awaited_once_with("test-session-id", "abandoned")
+        mock_notify.assert_awaited_once_with(SESSION_ID, "abandoned")
 
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
@@ -347,27 +356,34 @@ class TestConnectionBasedVerificationWebhooks:
 
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session.proof_status = AuthSessionState.NOT_STARTED
-        mock_auth_session.expired_timestamp = datetime.now(UTC) - timedelta(seconds=60)
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session = mock_auth_session.model_copy(
+            update={
+                "proof_status": AuthSessionState.NOT_STARTED,
+                "expired_timestamp": datetime.now(UTC) - timedelta(seconds=60),
+            }
+        )
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.send_problem_report = AsyncMock(return_value=True)
-        mock_client_instance.delete_connection = AsyncMock(return_value=True)
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.send_problem_report = AsyncMock(return_value=None)
+        mock_client_instance.delete_connection = AsyncMock(return_value=None)
         mock_acapy_client.return_value = mock_client_instance
 
         result = await post_topic(mock_request, "present_proof_v2_0", mock_db)
 
         assert result == {}
-        assert mock_auth_session.proof_status == AuthSessionState.EXPIRED
+        assert (
+            _saved_session(mock_auth_session_crud).proof_status
+            == AuthSessionState.EXPIRED
+        )
         mock_client_instance.send_problem_report.assert_called_once_with(
             "test-pres-ex-id",
             f"Presentation expired: timeout after {settings.CONTROLLER_PRESENTATION_EXPIRE_TIME} seconds",
         )
-        mock_notify.assert_awaited_once_with("test-session-id", "expired")
+        mock_notify.assert_awaited_once_with(SESSION_ID, "expired")
         # Verify single-use connection was cleaned up
         mock_client_instance.delete_connection.assert_called_once_with(
             "test-connection-id"
@@ -387,7 +403,7 @@ class TestConnectionBasedVerificationWebhooks:
         mock_db,
         mock_auth_session,
     ):
-        """Test that _cleanup__connection warns when delete_connection returns False."""
+        """_cleanup__connection logs and carries on when ACA-Py refuses the delete."""
         webhook_body = {
             "pres_ex_id": "test-pres-ex-id",
             "state": "done",
@@ -396,14 +412,16 @@ class TestConnectionBasedVerificationWebhooks:
         }
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session.multi_use = False
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session = mock_auth_session.model_copy(update={"multi_use": False})
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.delete_connection = AsyncMock(return_value=False)
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.delete_connection = AsyncMock(
+            return_value=AcapyError("connection not found")
+        )
         mock_acapy_client.return_value = mock_client_instance
 
         result = await post_topic(mock_request, "present_proof_v2_0", mock_db)
@@ -438,17 +456,20 @@ class TestConnectionBasedVerificationWebhooks:
         }
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
-        mock_acapy_client.return_value = MagicMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
+        mock_acapy_client.return_value = MagicMock(spec=AcapyClient)
 
         result = await post_topic(mock_request, "present_proof_v2_0", mock_db)
 
         assert result == {"status": "missing by_format"}
-        assert mock_auth_session.proof_status == AuthSessionState.FAILED
-        mock_notify.assert_awaited_once_with("test-session-id", "failed")
+        assert (
+            _saved_session(mock_auth_session_crud).proof_status
+            == AuthSessionState.FAILED
+        )
+        mock_notify.assert_awaited_once_with(SESSION_ID, "failed")
 
     @pytest.mark.asyncio
     @patch(
@@ -475,12 +496,12 @@ class TestConnectionBasedVerificationWebhooks:
 
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
+        mock_client_instance = MagicMock(spec=AcapyClient)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -509,35 +530,21 @@ class TestConnectionBasedVerificationWebhooks:
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
         # Mock auth session without pres_exch_id
-        mock_auth_session_no_pres_id = MagicMock(spec=AuthSession)
-        mock_auth_session_no_pres_id.id = "test-session-id"
-        mock_auth_session_no_pres_id.pres_exch_id = None
-        mock_auth_session_no_pres_id.connection_id = "test-connection-id"
-        mock_auth_session_no_pres_id.multi_use = False
-        mock_auth_session_no_pres_id.expired_timestamp = datetime.now(UTC) + timedelta(
-            seconds=3600
-        )
-        mock_auth_session_no_pres_id.ver_config_id = "test-ver-config-id"
-        mock_auth_session_no_pres_id.model_dump = MagicMock(
-            return_value={
-                "id": "test-session-id",
-                "pres_exch_id": None,
-                "connection_id": "test-connection-id",
-                "ver_config_id": "test-ver-config-id",
-                "request_parameters": {"test": "params"},
-                "pyop_auth_code": "test-auth-code",
-                "response_url": "http://test.com/callback",
-                "presentation_exchange": {},
-                "multi_use": False,
-            }
+        mock_auth_session_no_pres_id = AuthSession(
+            _id=PyObjectId(SESSION_ID),
+            connection_id="test-connection-id",
+            ver_config_id="test-ver-config-id",
+            request_parameters={"test": "params"},
+            pyop_auth_code="test-auth-code",
+            response_url="http://test.com/callback",
         )
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session_no_pres_id
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
+        mock_client_instance = MagicMock(spec=AcapyClient)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -604,8 +611,10 @@ class TestConnectionBasedVerificationIntegration:
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
     @patch("api.routers.acapy_handler.AuthSessionCRUD")
+    @patch("api.routers.acapy_handler.AcapyClient", autospec=True)
     async def test_connection_webhook_fallback_to_connection_id_lookup(
         self,
+        mock_acapy_client,
         mock_auth_session_crud,
         mock_request,
         mock_db,
@@ -639,8 +648,10 @@ class TestConnectionBasedVerificationIntegration:
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
     @patch("api.routers.acapy_handler.AuthSessionCRUD")
+    @patch("api.routers.acapy_handler.AcapyClient", autospec=True)
     async def test_connection_webhook_fallback_to_pres_exch_id_lookup(
         self,
+        mock_acapy_client,
         mock_auth_session_crud,
         mock_request,
         mock_db,
@@ -660,7 +671,7 @@ class TestConnectionBasedVerificationIntegration:
 
         # First two calls return None, third call (by pres_exch_id) returns auth_session
         mock_crud_instance.get_by_connection_id.side_effect = [None, None]
-        mock_crud_instance.get_by_pres_exch_id.return_value = mock_auth_session
+        mock_crud_instance.find_by_pres_exch_id.return_value = mock_auth_session
 
         # Execute
         result = await post_topic(mock_request, "connections", mock_db)
@@ -669,7 +680,7 @@ class TestConnectionBasedVerificationIntegration:
         assert result == {}
         # Should try both connection lookups and pres_exch_id lookup
         assert mock_crud_instance.get_by_connection_id.call_count == 2
-        mock_crud_instance.get_by_pres_exch_id.assert_called_once_with(
+        mock_crud_instance.find_by_pres_exch_id.assert_called_once_with(
             "test-invitation-id"
         )
 
@@ -682,7 +693,7 @@ class TestConnectionBasedVerificationIntegration:
         mock_request,
         mock_db,
     ):
-        """Test that exceptions during pres_exch_id lookup are handled gracefully."""
+        """A pres_exch_id lookup that finds nothing is not an error."""
         # Setup mocks
         webhook_body = {
             "connection_id": "test-connection-id",
@@ -696,16 +707,37 @@ class TestConnectionBasedVerificationIntegration:
 
         # All lookups fail
         mock_crud_instance.get_by_connection_id.side_effect = [None, None]
-        mock_crud_instance.get_by_pres_exch_id.side_effect = Exception("Database error")
+        mock_crud_instance.find_by_pres_exch_id.return_value = None
 
         # Execute - should not raise exception
         result = await post_topic(mock_request, "connections", mock_db)
 
         # Verify
         assert result == {}
-        mock_crud_instance.get_by_pres_exch_id.assert_called_once_with(
+        mock_crud_instance.find_by_pres_exch_id.assert_called_once_with(
             "test-invitation-id"
         )
+
+    @pytest.mark.asyncio
+    @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
+    @patch("api.routers.acapy_handler.AuthSessionCRUD")
+    async def test_connection_webhook_pres_exch_id_lookup_database_error_propagates(
+        self, mock_auth_session_crud, mock_request, mock_db
+    ):
+        """A database failure must not look like "no session found"."""
+        webhook_body = {
+            "connection_id": "test-connection-id",
+            "invitation_msg_id": "test-invitation-id",
+            "state": "active",
+        }
+        mock_request.body.return_value = json.dumps(webhook_body).encode()
+        mock_crud_instance = AsyncMock()
+        mock_auth_session_crud.return_value = mock_crud_instance
+        mock_crud_instance.get_by_connection_id.side_effect = [None, None]
+        mock_crud_instance.find_by_pres_exch_id.side_effect = RuntimeError("db down")
+
+        with pytest.raises(RuntimeError, match="db down"):
+            await post_topic(mock_request, "connections", mock_db)
 
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.settings.USE_CONNECTION_BASED_VERIFICATION", True)
@@ -730,7 +762,7 @@ class TestConnectionBasedVerificationIntegration:
 
         # All lookups return None
         mock_crud_instance.get_by_connection_id.side_effect = [None, None]
-        mock_crud_instance.get_by_pres_exch_id.return_value = None
+        mock_crud_instance.find_by_pres_exch_id.return_value = None
 
         # Execute
         result = await post_topic(mock_request, "connections", mock_db)
@@ -807,13 +839,13 @@ class TestConnectionBasedVerificationIntegration:
         mock_auth_session_crud.return_value.get_by_connection_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.send_presentation_request_by_connection.side_effect = (
-            Exception("Connection error")
+        mock_client_instance = MagicMock(spec=AcapyClient)
+        mock_client_instance.send_presentation_request_by_connection = AsyncMock(
+            return_value=AcapyError("Connection error")
         )
-        mock_client_instance.send_problem_report.return_value = True
+        mock_client_instance.send_problem_report = AsyncMock(return_value=None)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -821,9 +853,12 @@ class TestConnectionBasedVerificationIntegration:
 
         # Verify auth session was set to failed
         assert result == {}
-        assert mock_auth_session.proof_status == AuthSessionState.FAILED
-        mock_auth_session_crud.return_value.patch.assert_called()
-        mock_notify.assert_awaited_once_with("test-session-id", "failed")
+        assert (
+            _saved_session(mock_auth_session_crud).proof_status
+            == AuthSessionState.FAILED
+        )
+        mock_auth_session_crud.return_value.advance.assert_called()
+        mock_notify.assert_awaited_once_with(SESSION_ID, "failed")
 
 
 class TestProverRoleWebhooks:
@@ -911,18 +946,12 @@ class TestProverRoleWebhooks:
 
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.get_presentation_request = AsyncMock(
-            return_value={"by_format": {"test": "presentation"}}
-        )
-        mock_client_instance.delete_presentation_record_and_connection = AsyncMock(
-            return_value=(True, True, [])
-        )
+        mock_client_instance = MagicMock(spec=AcapyClient)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
@@ -930,7 +959,7 @@ class TestProverRoleWebhooks:
 
         # Verify that normal verifier logic was triggered (NOT early return)
         assert result == {}  # Not the prover-role response
-        mock_auth_session_crud.return_value.get_by_pres_exch_id.assert_called_once_with(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id.assert_called_once_with(
             "test-pres-ex-id"
         )
 
@@ -997,25 +1026,19 @@ class TestProverRoleWebhooks:
 
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
 
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        mock_client_instance = MagicMock()
-        mock_client_instance.get_presentation_request = AsyncMock(
-            return_value={"by_format": {"test": "presentation"}}
-        )
-        mock_client_instance.delete_presentation_record_and_connection = AsyncMock(
-            return_value=(True, True, [])
-        )
+        mock_client_instance = MagicMock(spec=AcapyClient)
         mock_acapy_client.return_value = mock_client_instance
 
         # Execute
         await post_topic(mock_request, "present_proof_v2_0", mock_db)
 
         # Verify that verifier logic was triggered (NOT early return)
-        mock_auth_session_crud.return_value.get_by_pres_exch_id.assert_called_once_with(
+        mock_auth_session_crud.return_value.find_by_pres_exch_id.assert_called_once_with(
             "test-pres-ex-id"
         )
 
@@ -1044,7 +1067,7 @@ class TestProverRoleWebhooks:
             }
 
             mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
-            mock_client = MagicMock()
+            mock_client = MagicMock(spec=AcapyClient)
             mock_acapy_client.return_value = mock_client
 
             result = await post_topic(mock_request, "present_proof_v2_0", mock_db)
@@ -1103,8 +1126,8 @@ class TestRecordRemovalWebhooks:
     ):
         webhook_body = {"pres_ex_id": "gone-pres-ex-id", "state": "abandoned"}
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
-            side_effect=HTTPException(status_code=404, detail="not found")
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
+            return_value=None
         )
 
         result = await post_topic(mock_request, "present_proof_v2_0", mock_db)
@@ -1115,18 +1138,17 @@ class TestRecordRemovalWebhooks:
     @pytest.mark.asyncio
     @patch("api.routers.acapy_handler.AuthSessionCRUD")
     @patch("api.routers.acapy_handler.AcapyClient")
-    async def test_non_404_lookup_errors_still_propagate(
+    async def test_lookup_errors_still_propagate(
         self, mock_acapy_client, mock_auth_session_crud, mock_request, mock_db
     ):
         webhook_body = {"pres_ex_id": "test-pres-ex-id", "state": "done"}
         mock_request.body.return_value = json.dumps(webhook_body).encode("ascii")
-        mock_auth_session_crud.return_value.get_by_pres_exch_id = AsyncMock(
-            side_effect=HTTPException(status_code=400, detail="bad")
+        mock_auth_session_crud.return_value.find_by_pres_exch_id = AsyncMock(
+            side_effect=RuntimeError("db down")
         )
 
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(RuntimeError, match="db down"):
             await post_topic(mock_request, "present_proof_v2_0", mock_db)
-        assert exc_info.value.status_code == 400
 
 
 class TestMiscWebhookCoverage:
@@ -1164,13 +1186,13 @@ class TestMiscWebhookCoverage:
         mock_auth_session_crud.return_value.get_by_connection_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_auth_session_crud.return_value.patch = AsyncMock()
+        mock_auth_session_crud.return_value.advance = fake_advance()
 
-        pres_response = MagicMock()
-        pres_response.pres_ex_id = "new-pres-ex-id"
-        pres_response.model_dump.return_value = {"pres_ex_id": "new-pres-ex-id"}
+        pres_response = CreatePresentationResponse(
+            thread_id="thread-id", pres_ex_id="new-pres-ex-id", pres_request={}
+        )
 
-        mock_client_instance = MagicMock()
+        mock_client_instance = MagicMock(spec=AcapyClient)
         mock_client_instance.send_presentation_request_by_connection = AsyncMock(
             return_value=pres_response
         )
@@ -1179,55 +1201,65 @@ class TestMiscWebhookCoverage:
         result = await post_topic(mock_request, "connections", mock_db)
 
         assert result == {}
-        assert mock_auth_session.pres_exch_id == "new-pres-ex-id"
-        assert mock_auth_session.connection_id == "test-connection-id"
-        mock_auth_session_crud.return_value.patch.assert_called_once()
+        mock_auth_session_crud.return_value.advance.assert_called_once()
+        saved = _saved_session(mock_auth_session_crud)
+        assert saved.pres_exch_id == "new-pres-ex-id"
+        assert saved.connection_id == "test-connection-id"
 
 
 # ===================================================================
-# Tests for _extract_credential_schemas / _extract_issuer_dids
+# Tests for _audit_presentations
 # ===================================================================
 
 
 def _make_presentation_data(identifiers, format_key="indy"):
     """Helper to build a minimal presentation_data dict."""
-    return {
-        "by_format": {
-            format_key: {
-                "pres": {
-                    "identifiers": identifiers,
-                }
-            }
-        }
-    }
+    return {"by_format": {"pres": {format_key: {"identifiers": identifiers}}}}
+
+
+def _schemas(data):
+    return _audit_presentations(data.get("by_format")).schema_names()
+
+
+def _issuers(data):
+    return _audit_presentations(data.get("by_format")).issuer_dids()
+
+
+@patch("api.routers.acapy_handler.logger")
+def test_unreadable_identifiers_warn_without_values(mock_logger):
+    data = _make_presentation_data([{"schema_id": ["secret-value"]}])
+
+    assert _schemas(data) == []
+    mock_logger.warning.assert_called_once()
+    assert "secret-value" not in str(mock_logger.warning.call_args)
 
 
 class TestExtractCredentialSchemas:
-    """Tests for _extract_credential_schemas from presentation data."""
+    """Schema names for the audit log."""
 
     def test_empty_data(self):
-        assert _extract_credential_schemas({}) == []
+        assert _schemas({}) == []
 
     def test_unqualified_did_schema_id(self):
         """Legacy unqualified DID: DXzMEuV1efR3RbU8vSkMbN:2:Person:1.0"""
         data = _make_presentation_data(
             [{"schema_id": "DXzMEuV1efR3RbU8vSkMbN:2:Person:1.0"}]
         )
-        assert _extract_credential_schemas(data) == ["Person"]
+        assert _schemas(data) == ["Person"]
 
     def test_qualified_did_schema_id(self):
         """Fully-qualified DID: did:sov:DXzMEuV1efR3RbU8vSkMbN:2:Person:1.0"""
         data = _make_presentation_data(
             [{"schema_id": "did:sov:DXzMEuV1efR3RbU8vSkMbN:2:Person:1.0"}]
         )
-        assert _extract_credential_schemas(data) == ["Person"]
+        assert _schemas(data) == ["Person"]
 
     def test_qualified_did_indy_schema_id(self):
         """did:indy:sovrin:ABC123:2:HealthCard:2.1"""
         data = _make_presentation_data(
             [{"schema_id": "did:indy:sovrin:ABC123:2:HealthCard:2.1"}]
         )
-        assert _extract_credential_schemas(data) == ["HealthCard"]
+        assert _schemas(data) == ["HealthCard"]
 
     def test_multiple_schemas_deduped_and_sorted(self):
         data = _make_presentation_data(
@@ -1237,68 +1269,71 @@ class TestExtractCredentialSchemas:
                 {"schema_id": "IssuerC:2:Zebra:1.0"},
             ]
         )
-        assert _extract_credential_schemas(data) == ["Alpha", "Zebra"]
+        assert _schemas(data) == ["Alpha", "Zebra"]
 
     def test_anoncreds_format(self):
         data = _make_presentation_data(
             [{"schema_id": "IssuerA:2:Person:1.0"}], format_key="anoncreds"
         )
-        assert _extract_credential_schemas(data) == ["Person"]
+        assert _schemas(data) == ["Person"]
 
     def test_no_marker_falls_back_to_raw(self):
         """When schema_id has no :2: marker, return the raw value."""
         data = _make_presentation_data([{"schema_id": "some-opaque-id"}])
-        assert _extract_credential_schemas(data) == ["some-opaque-id"]
+        assert _schemas(data) == ["some-opaque-id"]
 
     def test_missing_identifiers_key(self):
-        data = {"by_format": {"indy": {"pres": {}}}}
-        assert _extract_credential_schemas(data) == []
+        data = {"by_format": {"pres": {"indy": {}}}}
+        assert _schemas(data) == []
 
     def test_missing_schema_id_key(self):
         data = _make_presentation_data([{"cred_def_id": "something"}])
-        assert _extract_credential_schemas(data) == []
+        assert _schemas(data) == []
 
     def test_malformed_by_format(self):
-        assert _extract_credential_schemas({"by_format": "bad"}) == []
+        assert _schemas({"by_format": "bad"}) == []
+
+    def test_real_acapy_record(self):
+        """by_format nests the format under "pres", as ACA-Py sends it."""
+        assert _schemas(mock_presentation) == ["Person"]
 
     def test_schema_name_only_after_marker(self):
         """schema_id with only one part after :2: (no version)."""
         data = _make_presentation_data([{"schema_id": "DID:2:SchemaOnly"}])
-        assert _extract_credential_schemas(data) == ["SchemaOnly"]
+        assert _schemas(data) == ["SchemaOnly"]
 
     def test_exception_in_extraction_returns_empty(self):
         """When the by_format value is not dict-like, the exception is caught."""
-        # by_format value is a string, so .get("pres") raises AttributeError
-        data = {"by_format": {"indy": "not-a-dict"}}
-        assert _extract_credential_schemas(data) == []
+        data = {"by_format": {"pres": {"indy": "not-a-dict"}}}
+        assert _schemas(data) == []
 
 
 class TestExtractIssuerDids:
-    """Tests for _extract_issuer_dids from presentation data."""
+    """Issuer DIDs for the audit log."""
 
     def test_empty_data(self):
-        assert _extract_issuer_dids({}) == []
+        assert _issuers({}) == []
 
     def test_unqualified_did(self):
         """Legacy unqualified DID: DXzMEuV1efR3RbU8vSkMbN:3:CL:123:default"""
         data = _make_presentation_data(
             [{"cred_def_id": "DXzMEuV1efR3RbU8vSkMbN:3:CL:123:default"}]
         )
-        assert _extract_issuer_dids(data) == ["DXzMEuV1efR3RbU8vSkMbN"]
+        assert _issuers(data) == ["DXzMEuV1efR3RbU8vSkMbN"]
 
     def test_qualified_did_sov(self):
         """Fully-qualified DID: did:sov:DXzMEuV1efR3RbU8vSkMbN:3:CL:123:default"""
         data = _make_presentation_data(
             [{"cred_def_id": "did:sov:DXzMEuV1efR3RbU8vSkMbN:3:CL:123:default"}]
         )
-        assert _extract_issuer_dids(data) == ["did:sov:DXzMEuV1efR3RbU8vSkMbN"]
+        assert _issuers(data) == ["did:sov:DXzMEuV1efR3RbU8vSkMbN"]
 
     def test_qualified_did_indy(self):
         """did:indy:sovrin:ABC123:3:CL:456:latest"""
         data = _make_presentation_data(
             [{"cred_def_id": "did:indy:sovrin:ABC123:3:CL:456:latest"}]
         )
-        assert _extract_issuer_dids(data) == ["did:indy:sovrin:ABC123"]
+        assert _issuers(data) == ["did:indy:sovrin:ABC123"]
 
     def test_multiple_issuers_deduped_and_sorted(self):
         data = _make_presentation_data(
@@ -1308,45 +1343,73 @@ class TestExtractIssuerDids:
                 {"cred_def_id": "did:sov:ZZZ:3:CL:3:other"},
             ]
         )
-        assert _extract_issuer_dids(data) == ["did:sov:AAA", "did:sov:ZZZ"]
+        assert _issuers(data) == ["did:sov:AAA", "did:sov:ZZZ"]
 
     def test_anoncreds_format(self):
         data = _make_presentation_data(
             [{"cred_def_id": "IssuerA:3:CL:99:default"}], format_key="anoncreds"
         )
-        assert _extract_issuer_dids(data) == ["IssuerA"]
+        assert _issuers(data) == ["IssuerA"]
 
     def test_no_marker_falls_back_to_raw(self):
         """When cred_def_id has no :3:CL: marker, return the raw value."""
         data = _make_presentation_data([{"cred_def_id": "some-opaque-id"}])
-        assert _extract_issuer_dids(data) == ["some-opaque-id"]
+        assert _issuers(data) == ["some-opaque-id"]
 
     def test_missing_identifiers_key(self):
-        data = {"by_format": {"indy": {"pres": {}}}}
-        assert _extract_issuer_dids(data) == []
+        data = {"by_format": {"pres": {"indy": {}}}}
+        assert _issuers(data) == []
 
     def test_missing_cred_def_id_key(self):
         data = _make_presentation_data([{"schema_id": "something"}])
-        assert _extract_issuer_dids(data) == []
+        assert _issuers(data) == []
 
     def test_malformed_by_format(self):
-        assert _extract_issuer_dids({"by_format": "bad"}) == []
+        assert _issuers({"by_format": "bad"}) == []
+
+    def test_real_acapy_record(self):
+        assert _issuers(mock_presentation) == ["QEquAHkM35w4XVT3Ku5yat"]
 
     def test_both_formats_combined(self):
         """Identifiers present under both indy and anoncreds."""
         data = {
             "by_format": {
-                "indy": {
-                    "pres": {"identifiers": [{"cred_def_id": "did:sov:A:3:CL:1:t"}]}
-                },
-                "anoncreds": {
-                    "pres": {"identifiers": [{"cred_def_id": "did:sov:B:3:CL:2:t"}]}
-                },
+                "pres": {
+                    "indy": {"identifiers": [{"cred_def_id": "did:sov:A:3:CL:1:t"}]},
+                    "anoncreds": {
+                        "identifiers": [{"cred_def_id": "did:sov:B:3:CL:2:t"}]
+                    },
+                }
             }
         }
-        assert _extract_issuer_dids(data) == ["did:sov:A", "did:sov:B"]
+        assert _issuers(data) == ["did:sov:A", "did:sov:B"]
 
     def test_exception_in_extraction_returns_empty(self):
         """When the by_format value is not dict-like, the exception is caught."""
-        data = {"by_format": {"indy": "not-a-dict"}}
-        assert _extract_issuer_dids(data) == []
+        data = {"by_format": {"pres": {"indy": "not-a-dict"}}}
+        assert _issuers(data) == []
+
+
+class TestMalformedWebhookBodies:
+    @pytest.mark.asyncio
+    @patch("api.routers.acapy_handler.AuthSessionCRUD")
+    @patch("api.routers.acapy_handler.AcapyClient")
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"state": "done", "verified": "true"},
+            {"pres_ex_id": "pex-1", "state": "done", "by_format": "secret-value"},
+            {"pres_ex_id": "pex-1", "state": "done", "verified": True},
+        ],
+    )
+    async def test_rejected_with_422_without_echoing_input(
+        self, mock_acapy_client, mock_crud, body, mock_request, mock_db
+    ):
+        mock_request.body.return_value = json.dumps(body).encode()
+
+        with pytest.raises(HTTPException) as exc:
+            await post_topic(mock_request, "present_proof_v2_0", mock_db)
+
+        assert exc.value.status_code == 422
+        assert "secret-value" not in str(exc.value.detail)
+        mock_crud.assert_not_called()

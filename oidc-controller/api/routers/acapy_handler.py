@@ -1,24 +1,34 @@
-import contextlib
-import json
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Final
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import ValidationError
 from pymongo.database import Database
 
-from ..authSessions.crud import AuthSessionCRUD
-from ..authSessions.models import AuthSession, AuthSessionPatch, AuthSessionState
-from ..core.acapy.client import AcapyClient
-from ..core.config import settings
-from ..core.siem_audit import (
+from ..adapters.acapy.client import AcapyClient, AcapyError
+from ..adapters.siem_audit import (
     audit_proof_verification_failed,
     audit_proof_verified,
     audit_session_abandoned,
     audit_session_expired,
     audit_webhook_received,
 )
+from ..authSessions.crud import AuthSessionCRUD
+from ..authSessions.models import AuthSession
+from ..config import settings
+from ..core.acapy.models import CreatePresentationResponse
+from ..core.acapy.presentation import Presentations
+from ..core.acapy.webhooks import ConnectionWebhook, PresentProofWebhook
+from ..core.auth_session import (
+    Abandoned,
+    Expired,
+    Failed,
+    RequestSent,
+    Verified,
+)
+from ..core.models import FrozenModel
 from ..db.session import get_db
 from ..routers.sse import notify
 
@@ -27,88 +37,27 @@ logger: structlog.typing.FilteringBoundLogger = structlog.getLogger(__name__)
 router = APIRouter()
 
 
-def _extract_credential_schemas(presentation_data: dict) -> list[str]:
-    """
-    Extract schema names from verified presentation data.
-
-    Safe to log - schema names are public metadata, not PII.
-    """
-    schemas = set()
+def _audit_presentations(by_format: object) -> Presentations:
+    """Credential identifiers for the audit log. Schema names and issuer DIDs
+    are public metadata, not PII. Never raises, so a bad record can't fail a
+    login that ACA-Py already verified."""
+    pres = by_format.get("pres") if isinstance(by_format, dict) else None
     try:
-        # Try to extract from various proof formats
-        by_format = presentation_data.get("by_format", {})
-        for format_key in ["indy", "anoncreds"]:
-            if format_key in by_format:
-                pres = by_format[format_key].get("pres", {})
-                identifiers = pres.get("identifiers", [])
-                for identifier in identifiers:
-                    if schema_id := identifier.get("schema_id"):
-                        # schema_id format: <issuer_did>:2:<schema_name>:<version>
-                        # The issuer DID may itself contain colons (e.g. did:sov:ABC),
-                        # so we locate the ":2:" marker to split reliably.
-                        marker = ":2:"
-                        marker_pos = schema_id.find(marker)
-                        if marker_pos != -1:
-                            remainder = schema_id[marker_pos + len(marker) :]
-                            # remainder is "<schema_name>:<version>"
-                            rem_parts = remainder.split(":")
-                            if len(rem_parts) >= 2:
-                                schemas.add(rem_parts[0])
-                            else:
-                                schemas.add(remainder)
-                        else:
-                            schemas.add(schema_id)
-    except Exception as e:
-        # Return empty list if extraction fails
-        logger.debug(f"Failed to extract schemas from presentation data: {e}")
-    return sorted(schemas)
-
-
-def _extract_issuer_dids(presentation_data: dict) -> list[str]:
-    """
-    Extract issuer DIDs from verified presentation data.
-
-    Safe to log - DIDs are public identifiers, not PII.
-    """
-    issuers = set()
-    try:
-        by_format = presentation_data.get("by_format", {})
-        for format_key in ["indy", "anoncreds"]:
-            if format_key in by_format:
-                pres = by_format[format_key].get("pres", {})
-                identifiers = pres.get("identifiers", [])
-                for identifier in identifiers:
-                    if cred_def_id := identifier.get("cred_def_id"):
-                        # cred_def_id format: <issuer_did>:3:CL:<schema_seq_no>:<tag>
-                        # The issuer DID may itself contain colons (e.g. did:sov:ABC),
-                        # so we locate the ":3:CL:" marker to extract the DID prefix.
-                        marker = ":3:CL:"
-                        marker_pos = cred_def_id.find(marker)
-                        if marker_pos != -1:
-                            issuers.add(cred_def_id[:marker_pos])
-                        else:
-                            issuers.add(cred_def_id)
-    except Exception as e:
-        # Return empty list if extraction fails
-        logger.debug(f"Failed to extract issuer DIDs from presentation data: {e}")
-    return sorted(issuers)
-
-
-async def _send_problem_report_safely(
-    client: AcapyClient, pres_ex_id: str, description: str
-) -> None:
-    """Send a problem report with error handling."""
-    try:
-        await client.send_problem_report(pres_ex_id, description)
-        logger.info(f"Problem report sent for pres_ex_id: {pres_ex_id}")
-    except Exception as e:
-        logger.error(f"Failed to send problem report: {e}")
+        return Presentations.model_validate(pres or {})
+    except ValidationError as e:
+        # The error count only: the errors themselves can echo credential values.
+        logger.warning(
+            "Could not read credential identifiers for the audit log",
+            error_count=e.error_count(),
+        )
+        return Presentations()
 
 
 async def _cleanup__connection(
-    client: AcapyClient, auth_session: AuthSession, pres_ex_id: str, context: str
+    client: AcapyClient, auth_session: AuthSession, context: str
 ) -> None:
-    """Clean up connection with proper error handling."""
+    """Delete the session's connection if it was single-use. A failure is
+    only logged; the background cleanup retries it."""
     if (
         settings.USE_CONNECTION_BASED_VERIFICATION
         and auth_session.connection_id
@@ -118,31 +67,62 @@ async def _cleanup__connection(
     else:
         return
 
-    try:
-        if await client.delete_connection(connection_id_to_delete):
+    match await client.delete_connection(connection_id_to_delete):
+        case None:
             logger.info(
                 f"Successfully cleaned up single-use connection {connection_id_to_delete} after {context}"
             )
-        else:
+        case AcapyError(reason=reason):
             logger.warning(
-                f"Failed to cleanup single-use connection {connection_id_to_delete} after {context}"
+                f"Failed to cleanup single-use connection {connection_id_to_delete} after {context}",
+                reason=reason,
             )
 
-    except Exception as cleanup_error:
+
+async def _send_problem_report(
+    client: AcapyClient, pres_ex_id: str, description: str
+) -> None:
+    """Tell the wallet the exchange failed. A failure is only logged: the
+    session's outcome is already saved."""
+    if (error := await client.send_problem_report(pres_ex_id, description)) is not None:
         logger.warning(
-            f"Cleanup failed for presentation record {pres_ex_id} after {context}: {cleanup_error} - will be handled by background cleanup"
+            "Could not send problem report", pres_ex_id=pres_ex_id, reason=error.reason
         )
 
 
-async def _update_auth_session(db: Database, auth_session: AuthSession) -> None:
-    """Update auth session in database with error handling."""
-    await AuthSessionCRUD(db).patch(
-        str(auth_session.id), AuthSessionPatch(**auth_session.model_dump())
-    )
+async def _parse_webhook[M: FrozenModel](request: Request, model: type[M]) -> M:
+    try:
+        return model.model_validate_json(await request.body())
+    except ValidationError as e:
+        # Leave the input out of the error: it can hold presentation data.
+        raise HTTPException(
+            status_code=422,
+            detail=e.errors(include_input=False, include_url=False),
+        ) from e
 
 
-async def _parse_webhook_body(request: Request) -> dict[Any, Any]:
-    return json.loads((await request.body()).decode("ascii"))
+async def _find_connection_session(
+    db: Database, search_id: str | None, connection_id: str
+) -> AuthSession | None:
+    """Find the session a newly established connection belongs to.
+
+    The session stores the invitation message ID as its connection_id until
+    the real connection ID is known, so try that first, then the real
+    connection ID, then the search ID as a presentation exchange ID.
+    """
+    crud = AuthSessionCRUD(db)
+    logger.info(f"Looking for auth session with search_id: {search_id}")
+    if search_id and (session := await crud.get_by_connection_id(search_id)):
+        return session
+
+    logger.info(f"Trying to find auth session by connection_id: {connection_id}")
+    if session := await crud.get_by_connection_id(connection_id):
+        return session
+
+    if not search_id:
+        return None
+    logger.info(f"Trying to find auth session by pres_exch_id pattern: {search_id}")
+    return await crud.find_by_pres_exch_id(search_id)
 
 
 @router.post("/topic/{topic}/")
@@ -158,126 +138,93 @@ async def post_topic(request: Request, topic: str, db: Database = Depends(get_db
     match topic:
         case "connections":
             if settings.USE_CONNECTION_BASED_VERIFICATION:
-                webhook_body = await _parse_webhook_body(request)
-                logger.info(f">>>> connection_id: {webhook_body.get('connection_id')}")
-                logger.info(f">>>> connection state: {webhook_body.get('state')}")
+                connection = await _parse_webhook(request, ConnectionWebhook)
+                logger.info(f">>>> connection_id: {connection.connection_id}")
+                logger.info(f">>>> connection state: {connection.state}")
 
                 # Log request state for debugging but don't act on it yet
-                if webhook_body.get("state") == "request":
+                if connection.state == "request":
                     logger.info(
-                        f"Connection {webhook_body.get('connection_id')} is in request state, waiting for active/completed"
+                        f"Connection {connection.connection_id} is in request state, waiting for active/completed"
                     )
 
-                if webhook_body.get("state") in [
-                    "active",
-                    "completed",
-                ] and isinstance(webhook_body.get("connection_id"), str):
+                if (
+                    connection.state in ["active", "completed"]
+                    and connection.connection_id is not None
+                ):
                     # Connection established, now send presentation request
-                    connection_id = webhook_body["connection_id"]
-                    invitation_msg_id = webhook_body.get("invitation_msg_id")
+                    connection_id = connection.connection_id
 
-                    logger.debug(f"Full webhook body: {webhook_body}")
-                    logger.debug(f"Available keys: {list(webhook_body.keys())}")
+                    logger.debug(f"Full webhook body: {connection}")
 
                     # Try multiple possible fields for invitation message ID
-                    search_id = (
-                        invitation_msg_id
-                        or webhook_body.get("invi_msg_id")
-                        or webhook_body.get("invitation_id")
+                    search_id = connection.invitation_search_id()
+
+                    session: Final = await _find_connection_session(
+                        db, search_id, connection_id
                     )
 
-                    # Find the auth session by invitation message ID (stored as connection_id initially)
-                    logger.info(f"Looking for auth session with search_id: {search_id}")
-                    auth_session = (
-                        await AuthSessionCRUD(db).get_by_connection_id(search_id)
-                        if search_id
-                        else None
-                    )
-
-                    # If not found by invitation message ID, try by connection_id directly
-                    if not auth_session:
+                    if session:
+                        logger.info(f"Found auth session: {session.id}")
                         logger.info(
-                            f"Trying to find auth session by connection_id: {connection_id}"
-                        )
-                        auth_session = await AuthSessionCRUD(db).get_by_connection_id(
-                            connection_id
+                            f"Auth session has proof_request: {session.proof_request is not None}"
                         )
 
-                    # If still not found, try searching by pres_exch_id pattern
-                    if not auth_session and search_id:
-                        logger.info(
-                            f"Trying to find auth session by pres_exch_id pattern: {search_id}"
-                        )
-                        # This lookup might fail if the pattern doesn't match
-                        with contextlib.suppress(Exception):
-                            auth_session = await AuthSessionCRUD(
-                                db
-                            ).get_by_pres_exch_id(f"{search_id}")
-
-                    if auth_session:
-                        logger.info(f"Found auth session: {auth_session.id}")
-                        logger.info(
-                            f"Auth session has proof_request: {auth_session.proof_request is not None}"
-                        )
-
-                        if auth_session.proof_request:
+                        if session.proof_request:
                             logger.info(
                                 f"Sending presentation request to connection {connection_id}"
                             )
 
-                            # Send presentation request to the established connection
-                            try:
-                                pres_response = await client.send_presentation_request_by_connection(
-                                    connection_id=connection_id,
-                                    presentation_request_configuration=auth_session.proof_request,
-                                )
-
-                                # Update auth session with presentation exchange details and real connection ID
-                                auth_session.pres_exch_id = pres_response.pres_ex_id
-                                auth_session.presentation_exchange = (
-                                    pres_response.model_dump()
-                                )
-                                auth_session.connection_id = (
-                                    connection_id  # Update with real connection ID
-                                )
-                                await _update_auth_session(db, auth_session)
-
-                                logger.info(
-                                    f"Presentation request sent successfully: {pres_response.pres_ex_id}"
-                                )
-                            except Exception as e:
-                                logger.error(
-                                    f"Failed to send presentation request: {e}"
-                                )
-                                # Set auth session to failed state
-                                auth_session.proof_status = AuthSessionState.FAILED
-                                await _update_auth_session(db, auth_session)
-
-                                # Send problem report if we have a presentation exchange ID
-                                if auth_session.pres_exch_id:
-                                    await _send_problem_report_safely(
-                                        client,
-                                        auth_session.pres_exch_id,
-                                        f"Failed to send presentation request: {str(e)}",
+                            sent: Final = await client.send_presentation_request_by_connection(
+                                connection_id=connection_id,
+                                presentation_request_configuration=session.proof_request,
+                            )
+                            match sent:
+                                case CreatePresentationResponse():
+                                    # Record the exchange and the real connection ID
+                                    await AuthSessionCRUD(db).advance(
+                                        session,
+                                        RequestSent(
+                                            sent.pres_ex_id,
+                                            sent.model_dump(),
+                                            connection_id,
+                                        ),
                                     )
-
-                                # Emit failure status to frontend
-                                await notify(str(auth_session.id), "failed")
+                                    logger.info(
+                                        f"Presentation request sent successfully: {sent.pres_ex_id}"
+                                    )
+                                case AcapyError(reason=reason):
+                                    logger.error(
+                                        f"Failed to send presentation request: {reason}"
+                                    )
+                                    failed = await AuthSessionCRUD(db).advance(
+                                        session, Failed()
+                                    )
+                                    if isinstance(failed, AuthSession):
+                                        if failed.pres_exch_id:
+                                            # The reason stays in our logs; it can
+                                            # hold ACA-Py's response body.
+                                            await _send_problem_report(
+                                                client,
+                                                failed.pres_exch_id,
+                                                "Failed to send presentation request",
+                                            )
+                                        await notify(str(failed.id), "failed")
                         else:
                             logger.debug(
-                                f"Auth session found but no proof_request: {auth_session.id}"
+                                f"Auth session found but no proof_request: {session.id}"
                             )
                     else:
                         logger.debug(
-                            f"No auth session found for invitation_msg_id: {invitation_msg_id}"
+                            f"No auth session found for invitation_msg_id: {connection.invitation_msg_id}"
                         )
 
         case "present_proof_v2_0":
-            webhook_body = await _parse_webhook_body(request)
+            webhook_body = await _parse_webhook(request, PresentProofWebhook)
 
-            pres_ex_id = str(webhook_body.get("pres_ex_id"))
-            state = webhook_body.get("state")
-            role = webhook_body.get("role")
+            pres_ex_id = webhook_body.pres_ex_id
+            state = webhook_body.state
+            role = webhook_body.role
 
             # Emitted by ACA-Py for every record removal (auto-remove, cleanup)
             if state == "deleted":
@@ -293,16 +240,13 @@ async def post_topic(request: Request, topic: str, db: Database = Depends(get_db
                 role=role,
             )
 
-            logger.info(
-                f">>>> pres_exch_id: {webhook_body['pres_ex_id']}, state: {state}"
-            )
+            logger.info(f">>>> pres_exch_id: {pres_ex_id}, state: {state}")
 
             # Check for prover-role (issue #898)
 
             if role == "prover":
                 # Handle prover-role separately - VC-AuthN is responding to a proof request
-                connection_id = webhook_body.get("connection_id")
-                state = webhook_body.get("state")
+                connection_id = webhook_body.connection_id
 
                 logger.info(
                     f"Prover-role webhook received: {state}",
@@ -316,14 +260,10 @@ async def post_topic(request: Request, topic: str, db: Database = Depends(get_db
                 # Return early - do NOT trigger verifier-role logic or cleanup
                 return {"status": "prover-role event logged"}
 
-            # Existing verifier-role code continues below...
-            try:
-                auth_session = await AuthSessionCRUD(db).get_by_pres_exch_id(
-                    webhook_body["pres_ex_id"]
-                )
-            except HTTPException as e:
-                if e.status_code != 404:
-                    raise
+            auth_session: Final = await AuthSessionCRUD(db).find_by_pres_exch_id(
+                pres_ex_id
+            )
+            if auth_session is None:
                 # Acknowledge so ACA-Py does not retry for a session that no longer exists
                 logger.info(
                     "No auth session for presentation exchange, ignoring webhook",
@@ -332,160 +272,137 @@ async def post_topic(request: Request, topic: str, db: Database = Depends(get_db
                 )
                 return {"status": "unknown presentation exchange"}
 
-            if webhook_body["state"] == "presentation-received":
+            if state == "presentation-received":
                 logger.info("presentation-received")
 
-            if webhook_body["state"] == "done":
+            if state == "done":
                 duration_ms = int((time.time() - webhook_start_time) * 1000)
 
-                if webhook_body["verified"] == "true":
+                if webhook_body.is_verified:
                     logger.info("VERIFIED")
 
-                    by_format = webhook_body.get("by_format")
+                    by_format = webhook_body.by_format
                     if not by_format:
                         logger.error(
                             "Missing by_format in webhook body — cannot extract proof claims. "
                             "Ensure ACA-Py is configured with --debug-webhooks.",
-                            pres_ex_id=webhook_body["pres_ex_id"],
+                            pres_ex_id=pres_ex_id,
                         )
-                        auth_session.proof_status = AuthSessionState.FAILED
-                        await _update_auth_session(db, auth_session)
-                        await notify(str(auth_session.id), "failed")
+                        failed = await AuthSessionCRUD(db).advance(
+                            auth_session, Failed()
+                        )
+                        if isinstance(failed, AuthSession):
+                            await notify(str(failed.id), "failed")
                         await _cleanup__connection(
                             client,
                             auth_session,
-                            pres_ex_id,
                             "missing by_format in webhook body",
                         )
                         return {"status": "missing by_format"}
 
-                    auth_session.proof_status = AuthSessionState.VERIFIED
-                    auth_session.presentation_exchange = by_format
-                    logger.debug(
-                        f"Retrieved presentation data via API for {webhook_body['pres_ex_id']}"
+                    verified = await AuthSessionCRUD(db).advance(
+                        auth_session, Verified(by_format)
                     )
-
-                    # SIEM Audit: Log successful verification (metadata only, no PII)
-                    # Extract schema names from presentation for audit
-                    credential_schemas = _extract_credential_schemas(webhook_body)
-                    issuer_dids = _extract_issuer_dids(webhook_body)
-
-                    audit_proof_verified(
-                        session_id=str(auth_session.id),
-                        ver_config_id=auth_session.ver_config_id,
-                        credential_schemas=credential_schemas,
-                        issuer_dids=issuer_dids,
-                        duration_ms=duration_ms,
-                        revocation_checked=settings.SET_NON_REVOKED,
-                    )
-
-                    await notify(str(auth_session.id), "verified")
-                else:
-                    logger.info("VERIFICATION FAILED")
-                    auth_session.proof_status = AuthSessionState.FAILED
-
-                    # SIEM Audit: Log failed verification
-                    audit_proof_verification_failed(
-                        session_id=str(auth_session.id),
-                        ver_config_id=auth_session.ver_config_id,
-                        failure_category="unknown",  # ACA-Py doesn't provide detailed failure reason
-                        duration_ms=duration_ms,
-                    )
-
-                    await notify(str(auth_session.id), "failed")
-
-                    # Send problem report for failed verification in connection-based flow
-                    if (
-                        settings.USE_CONNECTION_BASED_VERIFICATION
-                        and auth_session.pres_exch_id
-                    ):
-                        await _send_problem_report_safely(
-                            client,
-                            auth_session.pres_exch_id,
-                            f"Presentation verification failed: {webhook_body.get('error_msg', 'Unknown error')}",
+                    if isinstance(verified, AuthSession):
+                        # SIEM Audit: Log successful verification (metadata only, no PII)
+                        presentations = _audit_presentations(by_format)
+                        audit_proof_verified(
+                            session_id=str(verified.id),
+                            ver_config_id=verified.ver_config_id,
+                            credential_schemas=presentations.schema_names(),
+                            issuer_dids=presentations.issuer_dids(),
+                            duration_ms=duration_ms,
+                            revocation_checked=settings.SET_NON_REVOKED,
                         )
 
-                await _update_auth_session(db, auth_session)
-                await _cleanup__connection(
-                    client, auth_session, pres_ex_id, "connection has been verified"
-                )
+                        await notify(str(verified.id), "verified")
+                else:
+                    logger.info("VERIFICATION FAILED")
+                    failed = await AuthSessionCRUD(db).advance(auth_session, Failed())
+                    if isinstance(failed, AuthSession):
+                        # SIEM Audit: Log failed verification
+                        audit_proof_verification_failed(
+                            session_id=str(failed.id),
+                            ver_config_id=failed.ver_config_id,
+                            failure_category="unknown",  # ACA-Py doesn't provide detailed failure reason
+                            duration_ms=duration_ms,
+                        )
 
-                # Connection cleanup is now handled above in the combined cleanup operation
-            if webhook_body["state"] == "abandoned":
+                        await notify(str(failed.id), "failed")
+
+                        # Send problem report for failed verification in connection-based flow
+                        if (
+                            settings.USE_CONNECTION_BASED_VERIFICATION
+                            and failed.pres_exch_id
+                        ):
+                            await _send_problem_report(
+                                client,
+                                failed.pres_exch_id,
+                                f"Presentation verification failed: {webhook_body.error_msg or 'Unknown error'}",
+                            )
+
+                await _cleanup__connection(
+                    client, auth_session, "connection has been verified"
+                )
+                return {}
+
+            if state == "abandoned":
                 logger.info("ABANDONED")
                 # Note: error_msg may contain sensitive info, log at debug level only
                 logger.debug(
-                    f"Abandonment reason: {webhook_body.get('error_msg', 'No reason provided')}"
+                    f"Abandonment reason: {webhook_body.error_msg or 'No reason provided'}"
                 )
-                auth_session.proof_status = AuthSessionState.ABANDONED
-
-                # SIEM Audit: Log session abandonment
-                duration_ms = int((time.time() - webhook_start_time) * 1000)
-                audit_session_abandoned(
-                    session_id=str(auth_session.id),
-                    ver_config_id=auth_session.ver_config_id,
-                    phase="wallet_response",
-                    duration_ms=duration_ms,
-                )
-
-                await notify(str(auth_session.id), "abandoned")
-
-                # Send problem report for abandoned presentation in connection-based flow
-                if (
-                    settings.USE_CONNECTION_BASED_VERIFICATION
-                    and auth_session.pres_exch_id
-                ):
-                    await _send_problem_report_safely(
-                        client,
-                        auth_session.pres_exch_id,
-                        f"Presentation abandoned: {webhook_body.get('error_msg', 'Unknown error')}",
+                abandoned = await AuthSessionCRUD(db).advance(auth_session, Abandoned())
+                if isinstance(abandoned, AuthSession):
+                    # SIEM Audit: Log session abandonment
+                    duration_ms = int((time.time() - webhook_start_time) * 1000)
+                    audit_session_abandoned(
+                        session_id=str(abandoned.id),
+                        ver_config_id=abandoned.ver_config_id,
+                        phase="wallet_response",
+                        duration_ms=duration_ms,
                     )
-                await _update_auth_session(db, auth_session)
-                await _cleanup__connection(
-                    client, auth_session, pres_ex_id, "abandonment"
-                )
 
-            # Check if expired. But only if the proof has not been started.
-            # Handle comparison between timezone-aware and naive datetimes
-            expired_time = auth_session.expired_timestamp
-            now_time = (
-                datetime.now(UTC) if expired_time.tzinfo is not None else datetime.now()
+                    await notify(str(abandoned.id), "abandoned")
+
+                    # Send problem report for abandoned presentation in connection-based flow
+                    if (
+                        settings.USE_CONNECTION_BASED_VERIFICATION
+                        and abandoned.pres_exch_id
+                    ):
+                        await _send_problem_report(
+                            client,
+                            abandoned.pres_exch_id,
+                            f"Presentation abandoned: {webhook_body.error_msg or 'Unknown error'}",
+                        )
+                await _cleanup__connection(client, auth_session, "abandonment")
+                return {}
+
+            # Any other state: the wallet may have gone quiet past the deadline.
+            expired = await AuthSessionCRUD(db).advance(
+                auth_session, Expired(datetime.now(UTC))
             )
-
-            if (
-                expired_time < now_time
-                and auth_session.proof_status == AuthSessionState.NOT_STARTED
-            ):
+            if isinstance(expired, AuthSession):
                 logger.info("EXPIRED")
-                auth_session.proof_status = AuthSessionState.EXPIRED
-
                 # SIEM Audit: Log session expiration
                 audit_session_expired(
-                    session_id=str(auth_session.id),
-                    ver_config_id=auth_session.ver_config_id,
+                    session_id=str(expired.id),
+                    ver_config_id=expired.ver_config_id,
                     phase="qr_scan",
                     timeout_seconds=settings.CONTROLLER_PRESENTATION_EXPIRE_TIME,
                 )
 
-                await notify(str(auth_session.id), "expired")
+                await notify(str(expired.id), "expired")
 
                 # Send problem report for expired presentation in connection-based flow
-                if (
-                    settings.USE_CONNECTION_BASED_VERIFICATION
-                    and auth_session.pres_exch_id
-                ):
-                    await _send_problem_report_safely(
+                if settings.USE_CONNECTION_BASED_VERIFICATION and expired.pres_exch_id:
+                    await _send_problem_report(
                         client,
-                        auth_session.pres_exch_id,
+                        expired.pres_exch_id,
                         f"Presentation expired: timeout after {settings.CONTROLLER_PRESENTATION_EXPIRE_TIME} seconds",
                     )
 
-                await _update_auth_session(db, auth_session)
-                await _cleanup__connection(
-                    client, auth_session, pres_ex_id, "expiration"
-                )
-
-            pass
+                await _cleanup__connection(client, expired, "expiration")
         case _:
             logger.debug("skipping webhook")
 

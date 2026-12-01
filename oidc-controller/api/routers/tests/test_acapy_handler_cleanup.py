@@ -5,11 +5,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from bson import ObjectId
 from fastapi import Request
 
 from api.authSessions.models import AuthSession, AuthSessionState
 from api.routers.acapy_handler import post_topic
+from api.routers.tests.fakes import fake_advance, saved_session
 
 
 class TestAcapyHandlerCleanup:
@@ -23,27 +23,15 @@ class TestAcapyHandlerCleanup:
     @pytest.fixture
     def mock_auth_session(self):
         """Mock auth session fixture."""
-        auth_session = MagicMock(spec=AuthSession)
-        auth_session.id = ObjectId()
-        auth_session.pres_exch_id = "test-pres-ex-id"
-        auth_session.connection_id = "test-connection-id"
-        auth_session.proof_status = AuthSessionState.NOT_STARTED
-        auth_session.expired_timestamp = datetime.now(UTC) + timedelta(seconds=3600)
-        auth_session.multi_use = False
-        auth_session.ver_config_id = "test-ver-config-id"
-        auth_session.model_dump.return_value = {
-            "id": str(auth_session.id),
-            "pres_exch_id": auth_session.pres_exch_id,
-            "connection_id": auth_session.connection_id,
-            "proof_status": AuthSessionState.VERIFIED,
-            "presentation_exchange": {},
-            "ver_config_id": "test-ver-config-id",
-            "request_parameters": {"test": "params"},
-            "pyop_auth_code": "test-auth-code",
-            "response_url": "http://test.com/callback",
-            "multi_use": False,
-        }
-        return auth_session
+        return AuthSession(
+            pres_exch_id="test-pres-ex-id",
+            connection_id="test-connection-id",
+            expired_timestamp=datetime.now(UTC) + timedelta(seconds=3600),
+            ver_config_id="test-ver-config-id",
+            request_parameters={"test": "params"},
+            pyop_auth_code="test-auth-code",
+            response_url="http://test.com/callback",
+        )
 
     @pytest.fixture
     def mock_request(self):
@@ -71,7 +59,7 @@ class TestAcapyHandlerCleanup:
         request.app = MagicMock()
         return request
 
-    @patch("api.routers.acapy_handler.AcapyClient")
+    @patch("api.routers.acapy_handler.AcapyClient", autospec=True)
     @patch("api.routers.acapy_handler.AuthSessionCRUD")
     @patch("api.routers.acapy_handler.notify")
     @pytest.mark.asyncio
@@ -87,10 +75,10 @@ class TestAcapyHandlerCleanup:
         """Test that cleanup is not attempted for failed verifications."""
         # Arrange
         mock_crud_instance = mock_auth_session_crud.return_value
-        mock_crud_instance.get_by_pres_exch_id = AsyncMock(
+        mock_crud_instance.find_by_pres_exch_id = AsyncMock(
             return_value=mock_auth_session
         )
-        mock_crud_instance.patch = AsyncMock()
+        mock_crud_instance.advance = fake_advance()
 
         mock_client_instance = mock_acapy_client.return_value
 
@@ -100,14 +88,12 @@ class TestAcapyHandlerCleanup:
         )
 
         # Assert
-        # Verify presentation data was NOT retrieved for failed verification
-        mock_client_instance.get_presentation_request.assert_not_called()
-
         # Verify cleanup was NOT attempted
         mock_client_instance.delete_presentation_record.assert_not_called()
 
         # Verify auth session was marked as failed
-        assert mock_auth_session.proof_status == AuthSessionState.FAILED
+        saved = saved_session(mock_crud_instance.advance)
+        assert saved.proof_status == AuthSessionState.FAILED
 
         # Verify SSE notification was sent for failure
         mock_notify.assert_awaited_once_with(str(mock_auth_session.id), "failed")
