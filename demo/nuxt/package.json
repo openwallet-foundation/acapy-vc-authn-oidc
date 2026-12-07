@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "bootstrap": "^5.3.9",
-    "nuxt": "^4.6.4",
+    "nuxt": "^4.7.1",
     "nuxt-oidc-auth": "^1.0.0-beta.13"
   },
   "overrides": {
